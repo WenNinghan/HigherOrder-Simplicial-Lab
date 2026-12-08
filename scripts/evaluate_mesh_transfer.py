@@ -22,14 +22,21 @@ from scipy.sparse.csgraph import connected_components
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from simplicial_lab.complexes import planar_punctured_complex
-from simplicial_lab.hodge import edge_winding_operator, harmonic_basis, hodge_laplacian_1
+from simplicial_lab.hodge import (
+    edge_winding_operator,
+    harmonic_basis,
+    helmholtz_hodge_decomposition,
+    hodge_laplacian_1,
+)
 from simplicial_lab.models import (
     EdgeLineGraphGCN,
     HodgeSimplicialNN,
     NodeGCNEdgePredictor,
     SimplicialTrajectoryClassifier,
+    copy_trainable,
     generate_edge_imputation_dataset,
     generate_homotopy_trajectory_dataset,
+    spectral_completion,
 )
 
 MESHES = {
@@ -84,7 +91,7 @@ def flux_data(mesh, count, seed):
 
 
 def localized_vortex_flux_data(mesh, count, seed, mask_ratio=0.40, patch_sigma=0.16, noise_std=0.03):
-    """Synthesize full-rank spatially localized vortex + dipole + harmonic edge cochains."""
+    """Synthesize scale-invariant full-rank localized vortex + dipole + harmonic edge cochains."""
     rng = np.random.default_rng(seed)
     B1 = mesh.B1.astype(float)
     B2 = mesh.B2.astype(float)
@@ -101,7 +108,18 @@ def localized_vortex_flux_data(mesh, count, seed, mask_ratio=0.40, patch_sigma=0
         for _ in range(4):
             c = v_xy[rng.integers(len(v_xy))]
             phi += rng.normal(0.0, 0.8) * np.exp(-np.sum((v_xy - c) ** 2, axis=1) / (2.0 * patch_sigma**2))
-        f_lin = B2 @ psi + B1.T @ phi + U_h @ rng.normal(0.0, 0.9, size=U_h.shape[1])
+        f_curl = B2 @ psi
+        f_grad = B1.T @ phi
+        f_curl = f_curl / (np.std(f_curl) + 1e-8)
+        f_grad = f_grad / (np.std(f_grad) + 1e-8)
+        if U_h.shape[1] > 0:
+            f_harm = U_h @ rng.normal(0.0, 1.0, size=U_h.shape[1])
+            std_h = np.std(f_harm)
+            f_harm = (f_harm / (std_h + 1e-8)) if std_h > 1e-12 else np.zeros_like(f_curl)
+        else:
+            f_harm = np.zeros_like(f_curl)
+        # Scale-invariant HHD mixture across unequal mesh sizes (~68% curl, ~21% grad, ~11% harm)
+        f_lin = f_curl + 0.55 * f_grad + 0.40 * f_harm
         f_lin = f_lin / (np.std(f_lin) + 1e-8)
         # Odd saturating permeability preserves exact orientation equivariance f(-x) = -f(x)
         f = np.tanh(1.35 * f_lin) + 0.45 * f_lin
@@ -118,18 +136,6 @@ def localized_vortex_flux_data(mesh, count, seed, mask_ratio=0.40, patch_sigma=0
         "y_true": torch.tensor(np.array(ys))[..., None],
         "mask_obs": torch.tensor(np.array(masks))[..., None],
     }
-
-
-def copy_trainable(source, target):
-    """Transfer learned weights only; target boundary, harmonic and Laplacian buffers stay local."""
-    src = dict(source.named_parameters())
-    dst = dict(target.named_parameters())
-    if src.keys() != dst.keys():
-        raise ValueError("Models have incompatible learned parameters.")
-    with torch.no_grad():
-        for name, parameter in dst.items():
-            parameter.copy_(src[name])
-    return target.eval()
 
 
 def fit_classifier(mesh, samples, kind, seed, device):
@@ -165,17 +171,6 @@ def harmonic_features(data, basis):
 
 def nearest_centers(coords, centers):
     return ((coords[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2).argmin(axis=1)
-
-
-def spectral_completion(data, basis, rcond=1e-8):
-    """Fit per-signal coefficients to the visible entries of a geometry-only dictionary."""
-    obs = data["x_obs"].squeeze(-1).numpy()
-    masks = data["mask_obs"].squeeze(-1).numpy().astype(bool)
-    predicted = []
-    for y, visible in zip(obs, masks):
-        weights = np.linalg.lstsq(basis[visible], y[visible], rcond=rcond)[0]
-        predicted.append(basis @ weights)
-    return np.array(predicted)
 
 
 def flux_score(data, predicted):
@@ -242,11 +237,17 @@ def run(device):
         labels = loops["y"].numpy()
         projected_winding_matches = np.max(np.abs(windings - CLASS_WINDINGS[labels]), axis=1) < 1e-4
         informed = fixed_generator_basis(mesh, harmonic[name])
+        loc_ys = loc_flux["y_true"].squeeze(-1).numpy()
+        loc_hhd = [helmholtz_hodge_decomposition(mesh, y).energy_fractions for y in loc_ys]
+        loc_hhd_mean = {
+            k: float(np.mean([h[k] for h in loc_hhd])) for k in ("grad", "curl", "harm")
+        }
         rows[name] = {
             **mesh_metadata(mesh, MESHES[name]),
             "loop_test_seed": loop_seed,
             "flux_test_seed": flux_seed,
             "localized_flux_test_seed": loc_seed,
+            "localized_flux_hhd_energy_fractions": loc_hhd_mean,
             "class_labels": labels.tolist(),
             "winding_label_matches": int(projected_winding_matches.sum()),
             "loop_predictions_by_seed": {},
@@ -265,6 +266,7 @@ def run(device):
 
     loc_eff_ranks = []
     source_svd_loc_scores = []
+    source_svd_best_ranks = []
     for seed in TRAIN_SEEDS:
         loops = loop_data(source, seed, train=True)
         coords = harmonic_features(loops, harmonic["source"])
@@ -306,6 +308,7 @@ def run(device):
         best_r = min((16, 32, 48, 64), key=lambda r: flux_score(
             val_loc, spectral_completion(val_loc, vt_loc[:r].T, rcond=1e-4)
         )["missing_mse"])
+        source_svd_best_ranks.append(int(best_r))
         source_svd_loc_scores.append(
             flux_score(tests["source"][2], spectral_completion(tests["source"][2], vt_loc[:best_r].T, rcond=1e-4))[
                 "missing_r2"
@@ -344,6 +347,7 @@ def run(device):
             "localized_flux_train_count": 180,
             "localized_flux_epochs": 150,
             "localized_flux_effective_ranks": loc_eff_ranks,
+            "localized_source_training_svd_best_ranks": source_svd_best_ranks,
             "localized_source_training_svd_mean_r2": float(np.mean(source_svd_loc_scores)),
             "flux_mask": 0.4,
             "flux_solenoidal_fraction": 0.5,
@@ -361,130 +365,6 @@ def run(device):
     }
 
 
-def plot_transfer(results, path):
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    plt.rcParams.update(
-        {
-            "font.family": "serif",
-            "font.serif": ["Times New Roman", "STIXGeneral", "DejaVu Serif"],
-            "font.weight": "bold",
-            "mathtext.fontset": "stix",
-            "font.size": 10.2,
-            "axes.titlesize": 11.4,
-            "axes.titleweight": "bold",
-            "axes.edgecolor": "#111111",
-            "axes.linewidth": 1.35,
-            "figure.facecolor": "#FFFFFF",
-            "savefig.facecolor": "#FFFFFF",
-        }
-    )
-
-    meshes = results["meshes"]
-    mesh_labels = [
-        f"Source\n({meshes['source']['n0_n1_n2'][1]}e)",
-        f"Coarse\n({meshes['coarse']['n0_n1_n2'][1]}e)",
-        f"Shifted\n({meshes['shifted']['n0_n1_n2'][1]}e)",
-        f"Fine\n({meshes['fine']['n0_n1_n2'][1]}e)",
-    ]
-
-    loop_methods = {
-        "harmonic_centroid": "Harmonic centroid",
-        "hodge_snn": "Hodge SNN",
-        "isotropic_l1": "Isotropic L1 GCN",
-        "edge_mlp": "Edge MLP",
-        "node_gcn": "Node GCN",
-    }
-    flux_methods = {
-        "hodge_snn": "Hodge SNN",
-        "isotropic_l1": "Isotropic L1 GCN",
-        "low_hodge": "Low Hodge modes",
-        "generator_informed": "Known 22-mode basis",
-    }
-    loc_methods = {
-        "hodge_snn": "Hodge SNN",
-        "isotropic_l1": "Isotropic L1 GCN",
-        "node_gcn": "Node GCN",
-        "low_hodge": "Low Hodge modes",
-    }
-
-    loop_matrix, flux_matrix, loc_matrix = [], [], []
-    for row in meshes.values():
-        labels = np.asarray(row["class_labels"])
-        loop_matrix.append(
-            [
-                100.0 * np.mean([np.mean(np.asarray(p[k]) == labels) for p in row["loop_predictions_by_seed"].values()])
-                for k in loop_methods
-            ]
-        )
-        flux_matrix.append(
-            [
-                np.mean([r[k]["missing_r2"] for r in row["flux_neural_by_seed"].values()])
-                for k in ("hodge_snn", "isotropic_l1")
-            ]
-            + [row["flux_linear"][k]["missing_r2"] for k in ("low_hodge", "generator_informed")]
-        )
-        loc_matrix.append(
-            [
-                np.mean([r[k]["missing_r2"] for r in row["localized_flux_neural_by_seed"].values()])
-                for k in ("hodge_snn", "isotropic_l1", "node_gcn")
-            ]
-            + [row["localized_flux_linear"]["low_hodge"]["missing_r2"]]
-        )
-
-    fig, axes = plt.subplots(1, 3, figsize=(16.4, 4.7))
-    panels = [
-        (np.array(loop_matrix).T, loop_methods, "(a) Loop Classification Accuracy (%)", "{:.1f}%", 20.0, 100.0, "YlGnBu"),
-        (np.array(flux_matrix).T, flux_methods, r"(b) Smooth 22-Mode Flow $R^2$", "{:.4f}", 0.40, 1.00, "YlGnBu"),
-        (np.array(loc_matrix).T, loc_methods, r"(c) Full-Rank Localized Vortex $R^2$", "{:.3f}", -0.25, 0.92, "YlGnBu"),
-    ]
-
-    for ax, (values, methods, title, fmt, vmin, vmax, cmap_name) in zip(axes, panels):
-        heat = ax.imshow(values, cmap=cmap_name, vmin=vmin, vmax=vmax, aspect="auto")
-        # Draw crisp interior cell gridlines
-        for x_g in np.arange(-0.5, values.shape[1], 1.0):
-            ax.axvline(x_g, color="#FFFFFF", linewidth=1.2, zorder=2)
-        for y_g in np.arange(-0.5, values.shape[0], 1.0):
-            ax.axhline(y_g, color="#FFFFFF", linewidth=1.2, zorder=2)
-        # Highlight Source vs Unseen Meshes boundary
-        ax.axvline(0.5, color="#B03A2E", linewidth=2.4, linestyle="--", zorder=4)
-
-        for (iy, ix), number in np.ndenumerate(values):
-            norm_val = heat.norm(np.clip(number, vmin, vmax))
-            txt_col = "#FFFFFF" if norm_val > 0.56 else "#111111"
-            ax.text(
-                ix,
-                iy,
-                fmt.format(number),
-                ha="center",
-                va="center",
-                fontsize=9.4,
-                fontfamily="Times New Roman",
-                fontweight="bold",
-                color=txt_col,
-                zorder=5,
-            )
-
-        ax.set_xticks(range(len(mesh_labels)), labels=mesh_labels)
-        ax.set_yticks(range(len(methods)), labels=list(methods.values()))
-        ax.set_title(title, pad=9, fontfamily="Times New Roman", fontweight="bold")
-        ax.tick_params(axis="both", direction="out", length=3.8, width=1.2, colors="#111111")
-        for spine in ax.spines.values():
-            spine.set_visible(True)
-            spine.set_edgecolor("#111111")
-            spine.set_linewidth(1.35)
-        for lbl in list(ax.get_xticklabels()) + list(ax.get_yticklabels()):
-            lbl.set_fontfamily("Times New Roman")
-            lbl.set_fontweight("bold")
-
-    fig.tight_layout(pad=1.15)
-    fig.savefig(path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
@@ -494,5 +374,4 @@ if __name__ == "__main__":
     results = run(torch.device(args.device))
     path = ROOT / "results/mesh_transfer.json"
     path.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    plot_transfer(results, ROOT / "assets/mesh_transfer.png")
     print(path)

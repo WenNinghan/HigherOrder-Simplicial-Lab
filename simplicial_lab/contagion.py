@@ -11,11 +11,27 @@ Implements the Simplicial Contagion Model (Iacopini et al., Nature Communication
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 
 from .complexes import SimplicialComplex, iacopini_rsc_complex
+
+
+def _validate_rates(
+    lambda_1: float,
+    lambda_2: float,
+    mu: float = 1.0,
+    dt: Optional[float] = None,
+    spontaneous_rate: float = 0.0,
+) -> None:
+    if lambda_1 < 0.0 or lambda_2 < 0.0 or mu < 0.0 or spontaneous_rate < 0.0:
+        raise ValueError(
+            f"Contagion rates must be non-negative, got lambda_1={lambda_1}, "
+            f"lambda_2={lambda_2}, mu={mu}, spontaneous_rate={spontaneous_rate}."
+        )
+    if dt is not None and dt <= 0.0:
+        raise ValueError(f"Time step dt must be strictly positive, got {dt}.")
 
 
 def analytical_mean_field_equilibria(
@@ -25,31 +41,41 @@ def analytical_mean_field_equilibria(
     """Compute exact steady states of ``d(rho)/d(tau) = -rho + lambda_1*rho*(1-rho) + lambda_2*rho^2*(1-rho)``.
 
     Returns dictionary with:
-    - ``stable_zero``: ``0.0`` if ``lambda_1 <= 1`` else ``None``
-    - ``unstable_zero``: ``0.0`` if ``lambda_1 > 1`` else ``None``
-    - ``stable_endemic``: upper root ``rho_+^*`` in ``(0, 1]`` if physically valid else ``None``
-    - ``unstable_separatrix``: middle root ``rho_-^*`` in ``(0, 1)`` if bistable else ``None``
+    - ``stable_zero``: ``0.0`` if ``rho = 0`` is stable to positive perturbations else ``None``
+      (at ``lambda_1 == 1, lambda_2 > 1``, ``d(rho)/d(tau) = (lambda_2 - 1) rho^2 - lambda_2 rho^3 > 0``
+      so ``rho = 0`` is nonlinearly unstable)
+    - ``unstable_zero``: ``0.0`` if ``rho = 0`` is unstable else ``None``
+    - ``stable_endemic``: upper root ``rho_+^*`` in ``(1e-12, 1]`` if physically valid else ``None``
+    - ``unstable_separatrix``: middle root ``rho_-^*`` in ``(1e-12, 1)`` if bistable else ``None``
     """
     l1 = float(lambda_1)
     l2 = float(lambda_2)
+    _validate_rates(l1, l2)
+    tol = 1e-12
 
-    stable_zero: Optional[float] = 0.0 if l1 <= 1.0 else None
-    unstable_zero: Optional[float] = 0.0 if l1 > 1.0 else None
+    zero_is_stable = (l1 < 1.0 - tol) or (abs(l1 - 1.0) <= tol and l2 <= 1.0 + tol)
+    stable_zero: Optional[float] = 0.0 if zero_is_stable else None
+    unstable_zero: Optional[float] = None if zero_is_stable else 0.0
     stable_endemic: Optional[float] = None
     unstable_sep: Optional[float] = None
 
-    if abs(l2) < 1e-12:
-        if l1 > 1.0:
+    if abs(l2) < tol:
+        if l1 > 1.0 + tol:
             stable_endemic = (l1 - 1.0) / l1
     else:
         disc = (l1 + l2) ** 2 - 4.0 * l2
-        if disc >= 0.0:
-            sqrt_d = float(np.sqrt(disc))
+        if disc >= -tol:
+            sqrt_d = float(np.sqrt(max(disc, 0.0)))
             rho_plus = ((l2 - l1) + sqrt_d) / (2.0 * l2)
             rho_minus = ((l2 - l1) - sqrt_d) / (2.0 * l2)
-            if 0.0 < rho_plus <= 1.0:
-                stable_endemic = float(rho_plus)
-            if 0.0 < rho_minus < 1.0 and disc > 1e-14 and l1 < 1.0 and l2 > 1.0:
+            if tol < rho_plus <= 1.0 + tol:
+                stable_endemic = float(min(rho_plus, 1.0))
+            if (
+                tol < rho_minus < 1.0 - tol
+                and disc > tol
+                and l1 < 1.0 - tol
+                and l2 > 1.0 + tol
+            ):
                 unstable_sep = float(rho_minus)
 
     return {
@@ -83,8 +109,10 @@ def analytical_bifurcation_curve(
         if eq["unstable_zero"] is not None:
             zero_unstable[idx] = 0.0
 
+    # Clamp saddle-node backward threshold to physical domain lambda_1 >= 0 (for lambda_2 >= 4,
+    # the endemic branch persists down to lambda_1 = 0).
     l1_tip_back = (
-        float(2.0 * np.sqrt(lambda_2) - lambda_2) if lambda_2 > 1.0 else 1.0
+        float(max(0.0, 2.0 * np.sqrt(lambda_2) - lambda_2)) if lambda_2 > 1.0 else 1.0
     )
     return {
         "lambda_1": l1_arr,
@@ -106,6 +134,7 @@ def simulate_mean_field_ode(
     dt: float = 0.05,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Integrate the homogeneous mean-field contagion ODE via 4th-order Runge-Kutta."""
+    _validate_rates(float(lambda_1), float(lambda_2), float(mu), dt=float(dt))
     n_steps = int(np.ceil(t_max / dt))
     times = np.linspace(0.0, n_steps * dt, n_steps + 1)
     rho = np.zeros(n_steps + 1, dtype=np.float64)
@@ -169,6 +198,7 @@ def simulate_simplicial_contagion_ode(
     Evolves ``p_i(t) in [0, 1]`` for all nodes ``i = 0 .. N0-1`` with microscopic rates
     ``beta_1 = mu * lambda_1 / <k1>`` and ``beta_2 = mu * lambda_2 / <k2>``.
     """
+    _validate_rates(float(lambda_1), float(lambda_2), float(mu), dt=float(dt))
     adj, tri_dir, k1_mean, k2_mean = _prepare_incidence_structures(sc)
     n0 = sc.num_nodes
     beta_1 = (mu * float(lambda_1) / k1_mean) if k1_mean > 0 else 0.0
@@ -232,6 +262,13 @@ def simulate_stochastic_contagion(
     seed: int = 42,
 ) -> Dict[str, np.ndarray]:
     """Run microscopic Markovian discrete-time SIS contagion on a SimplicialComplex."""
+    _validate_rates(
+        float(lambda_1),
+        float(lambda_2),
+        float(mu),
+        dt=float(dt),
+        spontaneous_rate=float(spontaneous_rate),
+    )
     rng = np.random.default_rng(seed)
     adj, tri_dir, k1_mean, k2_mean = _prepare_incidence_structures(sc)
     n0 = sc.num_nodes
@@ -239,10 +276,11 @@ def simulate_stochastic_contagion(
     beta_1 = (mu * float(lambda_1) / k1_mean) if k1_mean > 0 else 0.0
     beta_2 = (mu * float(lambda_2) / k2_mean) if k2_mean > 0 else 0.0
 
-    p1_step = min(1.0, beta_1 * dt)
-    p2_step = min(1.0, beta_2 * dt)
-    p_rec = min(1.0, mu * dt)
-    p_spont = min(1.0, spontaneous_rate * dt)
+    # Exact continuous-time Poisson step transition probabilities 1 - exp(-rate * dt)
+    p1_step = float(-np.expm1(-beta_1 * dt))
+    p2_step = float(-np.expm1(-beta_2 * dt))
+    p_rec = float(-np.expm1(-mu * dt))
+    p_spont = float(-np.expm1(-spontaneous_rate * dt))
 
     n_init = max(1, int(round(rho_init * n0))) if rho_init > 0 else 0
     state = np.zeros(n0, dtype=np.float64)
@@ -328,7 +366,7 @@ def run_hysteresis_sweep(
     rho_fwd = np.zeros(n_pts, dtype=np.float64)
     rho_bwd = np.zeros(n_pts, dtype=np.float64)
 
-    # Forward sweep: adiabatic continuation starting from small seed, keeping a tiny floor 2e-3
+    # Forward sweep: adiabatic continuation starting from small seed, keeping a tiny floor 4e-3
     p_curr = np.full(sc.num_nodes, 0.008, dtype=np.float64)
     for idx, l1 in enumerate(lambda_1_grid):
         p_seed = np.maximum(p_curr, 0.004)

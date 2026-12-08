@@ -7,14 +7,18 @@ random, and chemical reaction simplicial complex generators.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 
 
 def _canonical_edge(u: int, v: int) -> Tuple[int, int]:
     iu, iv = int(u), int(v)
+    if iu < 0 or iv < 0:
+        raise ValueError(f"Negative vertex index in 1-simplex ({iu}, {iv}) is not allowed.")
     if iu == iv:
         raise ValueError(f"Self-loop ({iu}, {iv}) is not a valid 1-simplex.")
     return (iu, iv) if iu < iv else (iv, iu)
@@ -22,6 +26,8 @@ def _canonical_edge(u: int, v: int) -> Tuple[int, int]:
 
 def _canonical_triangle(u: int, v: int, w: int) -> Tuple[int, int, int]:
     tri = sorted((int(u), int(v), int(w)))
+    if tri[0] < 0:
+        raise ValueError(f"Negative vertex index in 2-simplex ({u}, {v}, {w}) is not allowed.")
     if tri[0] == tri[1] or tri[1] == tri[2]:
         raise ValueError(f"Degenerate 2-simplex ({u}, {v}, {w}) with repeated vertices.")
     return (tri[0], tri[1], tri[2])
@@ -44,6 +50,8 @@ class SimplicialComplex:
         enforce_closure: bool = True,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
+        if int(num_nodes) < 0:
+            raise ValueError(f"num_nodes must be non-negative, got {num_nodes}.")
         tri_set = {_canonical_triangle(t[0], t[1], t[2]) for t in triangles}
         edge_set = {_canonical_edge(e[0], e[1]) for e in edges}
 
@@ -280,25 +288,115 @@ def _extract_boundary_loops(
 
     cycles_sorted = sorted(cycles, key=_poly_area, reverse=True)
     inner_cycles = cycles_sorted[1:]
+    if not inner_cycles or not hole_centers:
+        return []
+
+    # One-to-one assignment without replacement between hole centers and inner cycles
+    n_holes = len(hole_centers)
+    n_inner = len(inner_cycles)
+    cost = np.zeros((n_holes, n_inner), dtype=np.float64)
+    for hi, (cx, cy) in enumerate(hole_centers):
+        center = np.array([cx, cy], dtype=np.float64)
+        for ci, cyc in enumerate(inner_cycles):
+            cost[hi, ci] = float(np.linalg.norm(coords[cyc].mean(axis=0) - center))
+
+    row_ind, col_ind = linear_sum_assignment(cost)
+    assigned = sorted(zip(row_ind.tolist(), col_ind.tolist()), key=lambda pair: pair[0])
 
     matched_loops: List[List[int]] = []
-    for cx, cy in hole_centers:
-        center = np.array([cx, cy], dtype=np.float64)
-        if not inner_cycles:
-            break
-        best = min(
-            inner_cycles,
-            key=lambda cyc: float(np.linalg.norm(coords[cyc].mean(axis=0) - center)),
-        )
+    for hi, ci in assigned:
+        best = inner_cycles[ci]
+        center = np.array(hole_centers[hi], dtype=np.float64)
         pts = coords[best] - center
-        angles = np.arctan2(pts[:, 1], pts[:, 0])
-        # Sort or orient counter-clockwise
+        # Orient counter-clockwise (strictly positive signed area)
         signed_area = 0.5 * np.sum(
             pts[:, 0] * np.roll(pts[:, 1], -1) - np.roll(pts[:, 0], -1) * pts[:, 1]
         )
         ordered = list(best) if signed_area > 0 else list(reversed(best))
         matched_loops.append(ordered)
     return matched_loops
+
+
+def _signed_area2(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
+    """Return twice the signed 2D area of triangle (a, b, c) (positive for CCW)."""
+    return float((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+
+
+def _point_in_ccw_triangle(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> bool:
+    """Return True if point ``p`` lies inside or on the boundary of CCW triangle (a, b, c)."""
+    return (
+        _signed_area2(a, b, p) >= -1e-12
+        and _signed_area2(b, c, p) >= -1e-12
+        and _signed_area2(c, a, p) >= -1e-12
+    )
+
+
+def _ear_clip_polygon(
+    loop: Sequence[int],
+    coords: np.ndarray,
+    existing_edges: set[Tuple[int, int]],
+) -> List[Tuple[int, int, int]]:
+    """Triangulate a simple (possibly non-convex) CCW boundary loop via ear clipping.
+
+    Returns CCW-oriented vertex triples ``(u, v, w)`` with strictly positive signed area
+    and zero flipped/overlapping triangles.
+    """
+    poly = [int(v) for v in loop]
+    if len(poly) < 3:
+        raise ValueError(f"Cannot triangulate hole boundary with {len(poly)} vertices.")
+
+    pts = coords[poly]
+    poly_area = 0.5 * float(
+        np.sum(pts[:, 0] * np.roll(pts[:, 1], -1) - np.roll(pts[:, 0], -1) * pts[:, 1])
+    )
+    if poly_area < 0.0:
+        poly = list(reversed(poly))
+
+    oriented_tris: List[Tuple[int, int, int]] = []
+    while len(poly) > 3:
+        n = len(poly)
+        best_ear: Optional[Tuple[int, int, int, int]] = None
+        best_quality = -1.0
+        for avoid_existing in (True, False):
+            for i in range(n):
+                u = poly[(i - 1) % n]
+                v = poly[i]
+                w = poly[(i + 1) % n]
+                a2 = _signed_area2(coords[u], coords[v], coords[w])
+                if a2 <= 1e-12:
+                    continue
+                if avoid_existing and _canonical_edge(u, w) in existing_edges:
+                    continue
+                has_interior_vertex = False
+                for j in range(n):
+                    p_idx = poly[j]
+                    if p_idx == u or p_idx == v or p_idx == w:
+                        continue
+                    if _point_in_ccw_triangle(coords[p_idx], coords[u], coords[v], coords[w]):
+                        has_interior_vertex = True
+                        break
+                if has_interior_vertex:
+                    continue
+                e1 = float(np.linalg.norm(coords[v] - coords[u]))
+                e2 = float(np.linalg.norm(coords[w] - coords[v]))
+                e3 = float(np.linalg.norm(coords[u] - coords[w]))
+                quality = a2 / (e1 * e1 + e2 * e2 + e3 * e3 + 1e-12)
+                if quality > best_quality:
+                    best_quality = quality
+                    best_ear = (i, u, v, w)
+            if best_ear is not None:
+                break
+        if best_ear is None:
+            raise ValueError("Ear-clipping failed to triangulate non-convex hole boundary.")
+        ear_idx, u, v, w = best_ear
+        oriented_tris.append((u, v, w))
+        poly.pop(ear_idx)
+
+    u, v, w = poly[0], poly[1], poly[2]
+    if _signed_area2(coords[u], coords[v], coords[w]) <= 1e-12:
+        raise ValueError("Final ear-clipping triangle has non-positive area.")
+    oriented_tris.append((u, v, w))
+    return oriented_tris
 
 
 def planar_punctured_complex(
@@ -314,8 +412,13 @@ def planar_punctured_complex(
     excises vertices and triangles intersecting two interior circular obstacles, and
     triangulates the complement completely into filled 2-simplices.
     """
-    if nx < 9 or ny < 7:
-        raise ValueError("planar_punctured_complex requires nx >= 9 and ny >= 7 to separate 2 holes.")
+    n_holes = len(hole_centers)
+    if n_holes >= 2 and (nx < 10 or ny < 8):
+        raise ValueError(
+            "planar_punctured_complex requires nx >= 10 and ny >= 8 to separate >= 2 holes."
+        )
+    if nx < 5 or ny < 5:
+        raise ValueError("planar_punctured_complex requires nx >= 5 and ny >= 5.")
 
     rng = np.random.default_rng(seed)
     xs = np.linspace(-1.05, 1.05, nx)
@@ -399,13 +502,28 @@ def planar_punctured_complex(
     hole_loops = _extract_boundary_loops(
         sc_temp.edges, sc_temp.triangles, coords, hole_centers
     )
+
+    # Verify the generated complex actually preserves a single connected component
+    # with len(hole_centers) distinct topological holes (beta_0 == 1, beta_1 == n_holes).
+    adj_0 = csr_matrix(np.abs(sc_temp.B1) @ np.abs(sc_temp.B1.T))
+    n_comp = int(connected_components(adj_0, directed=False, return_labels=False))
+    distinct_loops = len({frozenset(loop) for loop in hole_loops})
+    expected_chi = 1 - n_holes
+    if n_comp != 1 or distinct_loops != n_holes or sc_temp.euler_characteristic != expected_chi:
+        raise ValueError(
+            f"planar_punctured_complex(nx={nx}, ny={ny}, hole_radius={hole_radius}) failed to "
+            f"produce a connected complex with {n_holes} distinct hole(s): got "
+            f"components={n_comp}, distinct_inner_loops={distinct_loops}, "
+            f"chi={sc_temp.euler_characteristic} (expected {expected_chi})."
+        )
+
+    existing_edges = set(sc_temp.edge_to_idx.keys())
     hole_caps: List[List[Tuple[int, int, int]]] = []
+    hole_caps_oriented: List[List[Tuple[int, int, int]]] = []
     for loop in hole_loops:
-        cap = [
-            _canonical_triangle(loop[0], loop[m], loop[m + 1])
-            for m in range(1, len(loop) - 1)
-        ]
-        hole_caps.append(cap)
+        oriented_cap = _ear_clip_polygon(loop, coords, existing_edges)
+        hole_caps_oriented.append(oriented_cap)
+        hole_caps.append([_canonical_triangle(u, v, w) for u, v, w in oriented_cap])
 
     metadata = {
         "name": "planar_punctured_complex",
@@ -413,6 +531,7 @@ def planar_punctured_complex(
         "hole_radius": float(hole_radius),
         "hole_boundary_loops": hole_loops,
         "hole_cap_triangles": hole_caps,
+        "hole_cap_oriented_triangles": hole_caps_oriented,
     }
     return SimplicialComplex(
         num_nodes=len(coords),

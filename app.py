@@ -6,6 +6,9 @@ Launch locally with:
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection, PolyCollection
@@ -15,8 +18,7 @@ import streamlit as st
 import torch
 
 from simplicial_lab import (
-    HodgeSimplicialNN,
-    NodeGCNEdgePredictor,
+    TiedL1SimplicialNN,
     analytical_bifurcation_curve,
     analytical_mean_field_equilibria,
     compute_betti_numbers,
@@ -35,6 +37,7 @@ from simplicial_lab import (
     trimolecular_reaction_complex,
 )
 
+RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
 st.set_page_config(
     page_title="HigherOrder-Simplicial-Lab Workbench",
@@ -101,12 +104,102 @@ def _plot_complex_flow(
                 zorder=5,
             )
         )
-        ax.text(cx, cy, f"Hole {'AB'[idx % 2]}", ha="center", va="center", fontsize=8, fontweight="bold", color="#7f1d1d", zorder=6)
+        ax.text(
+            cx,
+            cy,
+            f"Hole {'AB'[idx % 2]}",
+            ha="center",
+            va="center",
+            fontsize=8,
+            fontweight="bold",
+            color="#7f1d1d",
+            zorder=6,
+        )
 
     ax.set_aspect("equal")
     ax.set_xticks([])
     ax.set_yticks([])
     ax.set_title(title, fontsize=10.5, fontweight="bold")
+
+
+@st.cache_data(show_spinner=False)
+def _cached_sweep(n0_val: int, l2_val: float, seed_val: int):
+    sc_sim = iacopini_rsc_complex(n_nodes=n0_val, mean_k1=18.0, mean_k2=6.0, seed=seed_val)
+    grid = np.linspace(0.20, 1.40, 26)
+    sw = run_hysteresis_sweep(
+        sc=sc_sim, lambda_2=l2_val, lambda_1_grid=grid, t_relax=80.0, seed=seed_val
+    )
+    return sc_sim, sw
+
+
+@st.cache_data(show_spinner=True)
+def _run_live_imputation(eta_val: float, m_ratio: float, ep: int, sd: int):
+    sc_d = planar_punctured_complex(seed=sd)
+    metrics = train_and_eval_imputation(
+        sc_d,
+        solenoidal_fraction=eta_val,
+        mask_ratio=m_ratio,
+        n_train=110,
+        n_test=40,
+        epochs=ep,
+        hidden_channels=32,
+        seed=sd,
+    )
+
+    # Add matched TiedL1SimplicialNN and TrainingFlowSubspace (SVD) linear control on the exact same split
+    train_data = generate_edge_imputation_dataset(
+        sc_d, n_samples=110, mask_ratio=m_ratio, solenoidal_fraction=eta_val, seed=sd
+    )
+    test_data = generate_edge_imputation_dataset(
+        sc_d, n_samples=40, mask_ratio=m_ratio, solenoidal_fraction=eta_val, seed=sd + 10_000
+    )
+
+    torch.manual_seed(sd)
+    tied = TiedL1SimplicialNN(sc_d, hidden_channels=40, num_layers=4, filter_order=2)
+    opt = torch.optim.Adam(tied.parameters(), lr=3e-3, weight_decay=1e-5)
+    x_tr, y_tr, m_tr = train_data["x_obs"], train_data["y_true"], train_data["mask_obs"]
+    x_te, y_te, m_te = test_data["x_obs"], test_data["y_true"], test_data["mask_obs"]
+    miss_tr = 1.0 - m_tr
+    miss_te = 1.0 - m_te
+    tied.train()
+    for _ in range(ep):
+        opt.zero_grad()
+        pred = tied(x_tr, mask=m_tr)
+        loss_m = ((pred - y_tr) ** 2 * miss_tr).sum() / miss_tr.sum().clamp_min(1.0)
+        loss_o = ((pred - y_tr) ** 2 * m_tr).sum() / m_tr.sum().clamp_min(1.0)
+        (0.85 * loss_m + 0.15 * loss_o).backward()
+        opt.step()
+    tied.eval()
+    with torch.no_grad():
+        pred_t = tied(x_te, mask=m_te)
+        r2_m, mse_m = compute_r2_and_mse(pred_t, y_te, eval_mask=miss_te)
+        r2_a, mse_a = compute_r2_and_mse(pred_t, y_te, eval_mask=None)
+    metrics["TiedL1SimplicialNN"] = {
+        "missing_r2": r2_m,
+        "missing_mse": mse_m,
+        "overall_r2": r2_a,
+        "overall_mse": mse_a,
+    }
+
+    targets = y_tr.squeeze(-1).numpy().astype(np.float64)
+    _, singular, vt = np.linalg.svd(targets, full_matrices=False)
+    tol = np.finfo(np.float32).eps * max(targets.shape) * singular[0]
+    basis = vt[singular > tol].T
+    obs = x_te.squeeze(-1).numpy()
+    masks = m_te.squeeze(-1).numpy().astype(bool)
+    pred_svd = np.empty_like(obs)
+    for i, mask in enumerate(masks):
+        w, *_ = np.linalg.lstsq(basis[mask], obs[i, mask], rcond=None)
+        pred_svd[i] = basis @ w
+    r2_sm, mse_sm = compute_r2_and_mse(torch.from_numpy(pred_svd), y_te, eval_mask=miss_te)
+    r2_sa, mse_sa = compute_r2_and_mse(torch.from_numpy(pred_svd), y_te, eval_mask=None)
+    metrics["TrainingFlowSubspace (SVD)"] = {
+        "missing_r2": r2_sm,
+        "missing_mse": mse_sm,
+        "overall_r2": r2_sa,
+        "overall_mse": mse_sa,
+    }
+    return metrics
 
 
 st.title("🔺 HigherOrder-Simplicial-Lab: Algebraic Topology & Simplicial Deep Learning")
@@ -132,7 +225,7 @@ tab1, tab2, tab3 = st.tabs(
     [
         "1️⃣ Helmholtz-Hodge & Betti Topology Explorer",
         "2️⃣ Simplicial Contagion & Hysteresis Simulator",
-        "3️⃣ Hodge-SNN vs Pairwise-GCN Flux Imputation",
+        "3️⃣ Hodge-SNN, Tied-L1 & Cross-Mesh Benchmarks",
     ]
 )
 
@@ -177,7 +270,10 @@ with tab1:
 
     with col_main:
         m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Simplices (N0, N1, N2)", f"{sc_active.num_nodes}, {sc_active.num_edges}, {sc_active.num_triangles}")
+        m1.metric(
+            "Simplices (N0, N1, N2)",
+            f"{sc_active.num_nodes}, {sc_active.num_edges}, {sc_active.num_triangles}",
+        )
         m2.metric("Betti (beta_0, beta_1)", f"({beta_0}, {beta_1})")
         m3.metric("||B1 @ B2||_max", f"{sc_active.verify_boundary_identity():.1e}")
         m4.metric("Max Orthogonality Err", f"{hhd.orthogonality_errors['max']:.2e}")
@@ -195,7 +291,7 @@ with tab1:
             axes1[0, 1],
             sc_active,
             hhd.f_grad,
-            f"Gradient f_grad = B1^T phi  ({100*hhd.energy_fractions['grad']:.1f}%)",
+            f"Gradient f_grad = B1^T phi  ({100 * hhd.energy_fractions['grad']:.1f}%)",
             arrow_color="#1e3a8a",
             cmap_name="Blues",
         )
@@ -203,7 +299,7 @@ with tab1:
             axes1[1, 0],
             sc_active,
             hhd.f_curl,
-            f"Curl f_curl = B2 psi  ({100*hhd.energy_fractions['curl']:.1f}%)",
+            f"Curl f_curl = B2 psi  ({100 * hhd.energy_fractions['curl']:.1f}%)",
             arrow_color="#581c87",
             cmap_name="Purples",
         )
@@ -211,7 +307,7 @@ with tab1:
             axes1[1, 1],
             sc_active,
             hhd.f_harm,
-            f"Harmonic f_harm in ker(L1)  ({100*hhd.energy_fractions['harm']:.1f}%)",
+            f"Harmonic f_harm in ker(L1)  ({100 * hhd.energy_fractions['harm']:.1f}%)",
             arrow_color="#7c2d12",
             cmap_name="YlOrRd",
         )
@@ -223,15 +319,23 @@ with tab1:
         fig_spec, ax_spec = plt.subplots(figsize=(10.5, 2.4), constrained_layout=True)
         n_show = min(30, len(evals_l1))
         bar_colors = ["#dc2626" if ev < 1e-7 else "#2563eb" for ev in evals_l1[:n_show]]
-        ax_spec.bar(np.arange(n_show), evals_l1[:n_show], color=bar_colors, edgecolor="#1e293b", linewidth=0.5)
+        ax_spec.bar(
+            np.arange(n_show),
+            evals_l1[:n_show],
+            color=bar_colors,
+            edgecolor="#1e293b",
+            linewidth=0.5,
+        )
         ax_spec.set_xlabel("Eigenvalue Index k")
         ax_spec.set_ylabel("lambda_k(L1)")
-        ax_spec.set_title(f"Lowest {n_show} Eigenvalues of 1-Hodge Laplacian L1 (Red = Harmonic Zero-Modes, beta_1 = {beta_1})")
+        ax_spec.set_title(
+            f"Lowest {n_show} Eigenvalues of 1-Hodge Laplacian L1 (Red = Harmonic Zero-Modes, beta_1 = {beta_1})"
+        )
         st.pyplot(fig_spec)
         plt.close(fig_spec)
 
 # ===========================================================================
-# TAB 2: Higher-Order Simplicial Contagion & Hysteresis Simulator
+# TAB 2: Higher-Order Simplicial Contagion & Hysteresis Simulator (On-Demand)
 # ===========================================================================
 with tab2:
     c_left, c_right = st.columns([1, 3])
@@ -239,127 +343,188 @@ with tab2:
         lam2 = st.slider("2-Simplex Synergistic Infectivity (lambda_2)", 0.2, 3.6, 2.8, 0.1)
         lam1_probe = st.slider("Probe Pairwise Infectivity (lambda_1)", 0.25, 1.40, 0.78, 0.02)
         rsc_nodes_sim = st.slider("Complex Size N0", 80, 220, 140, 20)
-
-    @st.cache_data(show_spinner=False)
-    def _cached_sweep(n0_val: int, l2_val: float, seed_val: int):
-        sc_sim = iacopini_rsc_complex(n_nodes=n0_val, mean_k1=18.0, mean_k2=6.0, seed=seed_val)
-        grid = np.linspace(0.20, 1.40, 26)
-        sw = run_hysteresis_sweep(sc=sc_sim, lambda_2=l2_val, lambda_1_grid=grid, t_relax=80.0, seed=seed_val)
-        return sc_sim, sw
-
-    sc_sim, sweep_res = _cached_sweep(int(rsc_nodes_sim), float(lam2), int(global_seed))
-    tip_back = float(sweep_res.analytical["lambda_1_critical_backward"])
-    regime_str = "1st-Order Explosive (Bistable)" if lam2 > 1.0 else "2nd-Order Continuous"
+        run_sweep_btn = st.button("Run Hysteresis Sweep", type="primary", key="btn_run_sweep")
 
     with c_right:
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Transition Order", regime_str)
-        k2.metric("Forward Threshold lambda_1^fwd", "1.000")
-        k3.metric("Backward Tipping lambda_1^back", f"{tip_back:.3f}")
-        k4.metric("Max Hysteresis Gap Delta rho", f"{sweep_res.max_hysteresis_gap:.3f}")
+        if run_sweep_btn:
+            st.session_state["tab2_sweep_ready"] = (int(rsc_nodes_sim), float(lam2), int(global_seed))
 
-        fig2, (ax_bif, ax_ts) = plt.subplots(1, 2, figsize=(11.5, 4.5), constrained_layout=True)
-        dense_x = np.linspace(0.20, 1.40, 250)
-        ana = analytical_bifurcation_curve(dense_x, lambda_2=float(lam2))
-
-        if lam2 > 1.0:
-            ax_bif.axvspan(tip_back, 1.0, color="#fef2f2", alpha=0.85, label="Bistable Region")
-        ax_bif.plot(dense_x, ana["upper_stable"], color="#991b1b", lw=2.1, label="Mean-Field Stable")
-        ax_bif.plot(dense_x, ana["middle_unstable"], "--", color="#ef4444", lw=1.6, label="Unstable Separatrix")
-        ax_bif.plot(sweep_res.lambda_1_grid, sweep_res.rho_forward, "o-", color="#dc2626", ms=4.8, label="Forward Sweep")
-        ax_bif.plot(sweep_res.lambda_1_grid, sweep_res.rho_backward, "s-", color="#450a0a", ms=4.8, label="Backward Sweep")
-        ax_bif.axvline(lam1_probe, color="#2563eb", linestyle=":", lw=1.6, label=f"Probe lambda_1={lam1_probe:.2f}")
-        ax_bif.set_xlabel("Pairwise Infectivity lambda_1")
-        ax_bif.set_ylabel("Steady-State Infected Fraction rho^*")
-        ax_bif.set_title("Simplicial Bifurcation & Hysteresis Loop")
-        ax_bif.legend(fontsize=8)
-        ax_bif.grid(True, linestyle=":", alpha=0.45)
-
-        eq_probe = analytical_mean_field_equilibria(float(lam1_probe), float(lam2))
-        for r0, col, lbl in [
-            (0.05, "#2563eb", "Low Seed (rho_0 = 0.05)"),
-            (0.14, "#60a5fa", "Moderate Seed (rho_0 = 0.14)"),
-            (0.32, "#f97316", "High Seed (rho_0 = 0.32)"),
-            (0.65, "#b91c1c", "Endemic Seed (rho_0 = 0.65)"),
-        ]:
-            tr = simulate_simplicial_contagion_ode(
-                sc_sim, lambda_1=float(lam1_probe), lambda_2=float(lam2), rho_init=r0, t_max=45.0, seed=int(global_seed)
+        if "tab2_sweep_ready" not in st.session_state:
+            st.info(
+                "Click **Run Hysteresis Sweep** on the left to integrate the quenched simplicial "
+                "contagion ODE across the bifurcation curve (prevents blocking Tab 1 updates)."
             )
-            ax_ts.plot(tr["times"], tr["rho"], color=col, lw=2.0, label=lbl)
-        if eq_probe["unstable_separatrix"] is not None:
-            ax_ts.axhline(eq_probe["unstable_separatrix"], color="#dc2626", linestyle="--", lw=1.4, label="Separatrix rho_-^*")
-        ax_ts.set_xlabel("Dimensionless Time tau")
-        ax_ts.set_ylabel("Infected Fraction rho(tau)")
-        ax_ts.set_title(f"Trajectories at lambda_1 = {lam1_probe:.2f}, lambda_2 = {lam2:.1f}")
-        ax_ts.set_ylim(-0.03, 0.90)
-        ax_ts.legend(fontsize=8)
-        ax_ts.grid(True, linestyle=":", alpha=0.45)
+        else:
+            n0_run, l2_run, sd_run = st.session_state["tab2_sweep_ready"]
+            sc_sim, sweep_res = _cached_sweep(n0_run, l2_run, sd_run)
+            tip_back = float(sweep_res.analytical["lambda_1_critical_backward"])
+            regime_str = "1st-Order Explosive (Bistable)" if l2_run > 1.0 else "2nd-Order Continuous"
 
-        st.pyplot(fig2)
-        plt.close(fig2)
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Transition Order", regime_str)
+            k2.metric("Forward Threshold lambda_1^fwd", "1.000")
+            k3.metric("Backward Tipping lambda_1^back", f"{tip_back:.3f}")
+            k4.metric("Max Hysteresis Gap Delta rho", f"{sweep_res.max_hysteresis_gap:.3f}")
+
+            fig2, (ax_bif, ax_ts) = plt.subplots(1, 2, figsize=(11.5, 4.5), constrained_layout=True)
+            dense_x = np.linspace(0.20, 1.40, 250)
+            ana = analytical_bifurcation_curve(dense_x, lambda_2=l2_run)
+
+            if l2_run > 1.0:
+                ax_bif.axvspan(tip_back, 1.0, color="#fef2f2", alpha=0.85, label="Bistable Region")
+            ax_bif.plot(dense_x, ana["upper_stable"], color="#991b1b", lw=2.1, label="Mean-Field Stable")
+            ax_bif.plot(
+                dense_x, ana["middle_unstable"], "--", color="#ef4444", lw=1.6, label="Unstable Separatrix"
+            )
+            ax_bif.plot(
+                sweep_res.lambda_1_grid,
+                sweep_res.rho_forward,
+                "o-",
+                color="#dc2626",
+                ms=4.8,
+                label="Forward Sweep",
+            )
+            ax_bif.plot(
+                sweep_res.lambda_1_grid,
+                sweep_res.rho_backward,
+                "s-",
+                color="#450a0a",
+                ms=4.8,
+                label="Backward Sweep",
+            )
+            ax_bif.axvline(
+                lam1_probe,
+                color="#2563eb",
+                linestyle=":",
+                lw=1.6,
+                label=f"Probe lambda_1={lam1_probe:.2f}",
+            )
+            ax_bif.set_xlabel("Pairwise Infectivity lambda_1")
+            ax_bif.set_ylabel("Steady-State Infected Fraction rho^*")
+            ax_bif.set_title("Simplicial Bifurcation & Hysteresis Loop")
+            ax_bif.legend(fontsize=8)
+            ax_bif.grid(True, linestyle=":", alpha=0.45)
+
+            eq_probe = analytical_mean_field_equilibria(float(lam1_probe), l2_run)
+            for r0 in (0.04, 0.06, 0.14, 0.32, 0.65):
+                tr = simulate_simplicial_contagion_ode(
+                    sc_sim,
+                    lambda_1=float(lam1_probe),
+                    lambda_2=l2_run,
+                    rho_init=r0,
+                    t_max=45.0,
+                    seed=sd_run,
+                )
+                to_endemic = float(tr["rho"][-1]) > 0.20
+                col = "#b91c1c" if to_endemic else "#2563eb"
+                ax_ts.plot(tr["times"], tr["rho"], color=col, lw=2.0, label=f"rho_0={r0:.2f} -> {tr['rho'][-1]:.2f}")
+            if eq_probe["unstable_separatrix"] is not None:
+                ax_ts.axhline(
+                    eq_probe["unstable_separatrix"],
+                    color="#dc2626",
+                    linestyle="--",
+                    lw=1.4,
+                    label="MF Separatrix rho_-^*",
+                )
+            ax_ts.set_xlabel("Dimensionless Time tau")
+            ax_ts.set_ylabel("Infected Fraction rho(tau)")
+            ax_ts.set_title(f"Quenched ODE Basin Splitting (lambda_1={lam1_probe:.2f}, lambda_2={l2_run:.1f})")
+            ax_ts.set_ylim(-0.03, 0.90)
+            ax_ts.legend(fontsize=8)
+            ax_ts.grid(True, linestyle=":", alpha=0.45)
+
+            st.pyplot(fig2)
+            plt.close(fig2)
 
 # ===========================================================================
-# TAB 3: Hodge-SNN vs Pairwise-GCN Edge Flux Imputation Live Demo
+# TAB 3: Hodge-SNN, Matched Tied-L1 & Precomputed Cross-Mesh Results
 # ===========================================================================
 with tab3:
+    aniso_path = RESULTS_DIR / "anisotropic_constitutive_control.json"
+    if aniso_path.exists():
+        aniso_json = json.loads(aniso_path.read_text(encoding="utf-8"))
+        st.subheader("Precomputed 10-Seed Architecture-Matched Tied-L1 Control")
+        summary_rows = []
+        for c in aniso_json.get("paired_10seed_contrasts", []):
+            summary_rows.append(
+                {
+                    "Paired Contrast": c["contrast"],
+                    "Model A (mean +/- SD)": f"{c['mean_a']:.4f} +/- {c['sd_a']:.4f}",
+                    "Model B (mean +/- SD)": f"{c['mean_b']:.4f} +/- {c['sd_b']:.4f}",
+                    "Mean Diff (95% CI)": f"{c['mean_diff']:+.4f} [{c['ci95'][0]:+.4f}, {c['ci95'][1]:+.4f}]",
+                    "Holm p": f"{c['p_holm']:.4g}",
+                }
+            )
+        st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
+        st.markdown("---")
+
     d_left, d_right = st.columns([1, 3])
     with d_left:
         eta_pct = st.slider("Solenoidal (Curl + Harmonic) Energy %", 0, 100, 75, 5)
         mask_pct = st.slider("Missing Edge Mask %", 15, 60, 40, 5)
         epochs_demo = st.slider("Training Epochs", 40, 150, 90, 10)
-
-    @st.cache_data(show_spinner=True)
-    def _run_live_imputation(eta_val: float, m_ratio: float, ep: int, sd: int):
-        sc_d = planar_punctured_complex(seed=sd)
-        metrics = train_and_eval_imputation(
-            sc_d,
-            solenoidal_fraction=eta_val,
-            mask_ratio=m_ratio,
-            n_train=110,
-            n_test=40,
-            epochs=ep,
-            hidden_channels=32,
-            seed=sd,
+        run_imp_btn = st.button("Run Live Imputation Benchmark", type="primary", key="btn_run_imp")
+        st.caption(
+            "Note: `EdgeMLP` (bias-free odd tanh) outputs identically 0.0 on zero-masked edges "
+            "and serves as a topology-free zero-imputation sanity floor. `NodeGCN` lies strictly "
+            "in `im(B1.T)`, so on pure solenoidal flows its global Full-Complex R^2 <= 0 even when "
+            "mask-induced divergence gives positive Missing-Edge R^2."
         )
-        return metrics
-
-    metrics_live = _run_live_imputation(eta_pct / 100.0, mask_pct / 100.0, int(epochs_demo), int(global_seed))
 
     with d_right:
-        df_live = pd.DataFrame(
-            [
-                {
-                    "Architecture": m,
-                    "Missing-Edge Test R^2": round(v["missing_r2"], 4),
-                    "Missing-Edge Test MSE": round(v["missing_mse"], 4),
-                    "Full-Complex R^2": round(v["overall_r2"], 4),
-                }
-                for m, v in metrics_live.items()
-            ]
-        )
-        st.subheader(" Quantitative Missing Edge Flux Reconstruction")
-        st.dataframe(df_live, use_container_width=True, hide_index=True)
-
-        fig3, ax_bar = plt.subplots(figsize=(9.5, 3.6), constrained_layout=True)
-        names = list(metrics_live.keys())
-        r2_vals = [metrics_live[m]["missing_r2"] for m in names]
-        cols = ["#2563eb", "#64748b", "#d97706", "#b91c1c"]
-        bars = ax_bar.bar(names, r2_vals, color=cols, edgecolor="#1e293b", width=0.52)
-        ax_bar.axhline(0.0, color="#94a3b8", linestyle="--", lw=1.0)
-        for b, val in zip(bars, r2_vals):
-            ax_bar.text(
-                b.get_x() + b.get_width() / 2,
-                max(val, 0.0) + 0.03,
-                f"R^2 = {val:.3f}",
-                ha="center",
-                fontweight="bold",
-                fontsize=9.5,
+        if run_imp_btn:
+            st.session_state["tab3_imp_params"] = (
+                eta_pct / 100.0,
+                mask_pct / 100.0,
+                int(epochs_demo),
+                int(global_seed),
             )
-        ax_bar.set_ylim(min(-0.15, min(r2_vals) - 0.1), 1.08)
-        ax_bar.set_ylabel("Missing-Edge Test R^2")
-        ax_bar.set_title(
-            f"Imputation Performance at {eta_pct}% Solenoidal (Curl+Harmonic) Energy & {mask_pct}% Masked Edges"
-        )
-        ax_bar.grid(True, axis="y", linestyle=":", alpha=0.45)
-        st.pyplot(fig3)
-        plt.close(fig3)
+
+        if "tab3_imp_params" not in st.session_state:
+            st.info(
+                "Click **Run Live Imputation Benchmark** on the left to train `NodeGCN`, `EdgeMLP`, "
+                "`Isotropic-L1-GCN`, `TiedL1SimplicialNN`, `HodgeSimplicialNN`, and the linear "
+                "`TrainingFlowSubspace (SVD)` control on demand."
+            )
+        else:
+            eta_v, mask_v, ep_v, sd_v = st.session_state["tab3_imp_params"]
+            metrics_live = _run_live_imputation(eta_v, mask_v, ep_v, sd_v)
+
+            df_live = pd.DataFrame(
+                [
+                    {
+                        "Architecture": m,
+                        "Missing-Edge Test R^2": round(v["missing_r2"], 4),
+                        "Missing-Edge Test MSE": round(v["missing_mse"], 4),
+                        "Full-Complex R^2": round(v["overall_r2"], 4),
+                    }
+                    for m, v in metrics_live.items()
+                ]
+            )
+            st.subheader("Quantitative Missing Edge Flux Reconstruction")
+            st.dataframe(df_live, width="stretch", hide_index=True)
+
+            fig3, ax_bar = plt.subplots(figsize=(10.2, 3.8), constrained_layout=True)
+            names = list(metrics_live.keys())
+            r2_vals = [metrics_live[m]["missing_r2"] for m in names]
+            cols = ["#2563eb", "#64748b", "#d97706", "#b91c1c", "#0f766e", "#1e293b"][: len(names)]
+            bars = ax_bar.bar(names, r2_vals, color=cols, edgecolor="#1e293b", width=0.52)
+            ax_bar.axhline(0.0, color="#94a3b8", linestyle="--", lw=1.0)
+            for b, val in zip(bars, r2_vals):
+                ax_bar.text(
+                    b.get_x() + b.get_width() / 2,
+                    max(val, 0.0) + 0.03,
+                    f"R^2 = {val:.3f}",
+                    ha="center",
+                    fontweight="bold",
+                    fontsize=9.0,
+                )
+            ax_bar.set_ylim(min(-0.15, min(r2_vals) - 0.1), 1.10)
+            ax_bar.set_ylabel("Missing-Edge Test R^2")
+            ax_bar.set_title(
+                f"Imputation Performance at {int(round(100 * eta_v))}% Solenoidal Energy & {int(round(100 * mask_v))}% Masked Edges"
+            )
+            ax_bar.tick_params(axis="x", labelsize=8.5)
+            ax_bar.grid(True, axis="y", linestyle=":", alpha=0.45)
+            st.pyplot(fig3)
+            plt.close(fig3)

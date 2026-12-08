@@ -9,31 +9,41 @@
       "solenoidal_fraction": 0.0,
       "train_rank": 10,
       "missing_r2": 0.9999339369609782,
-      "missing_mse": 6.619707710342482e-05
+      "missing_mse": 6.619707710342482e-05,
+      "overall_r2": 0.9999370487361241,
+      "overall_mse": 6.293744081631303e-05
     },
     {
       "solenoidal_fraction": 0.25,
       "train_rank": 22,
       "missing_r2": 0.9998339640283926,
-      "missing_mse": 0.00016570249863434583
+      "missing_mse": 0.00016570249863434583,
+      "overall_r2": 0.9998531818772347,
+      "overall_mse": 0.00014674788690172136
     },
     {
       "solenoidal_fraction": 0.5,
       "train_rank": 22,
       "missing_r2": 0.9998332220624193,
-      "missing_mse": 0.00016611891624052078
+      "missing_mse": 0.00016611891624052078,
+      "overall_r2": 0.9998528260644898,
+      "overall_mse": 0.00014709430979564786
     },
     {
       "solenoidal_fraction": 0.75,
       "train_rank": 22,
       "missing_r2": 0.9998326064514547,
-      "missing_mse": 0.00016653513011988252
+      "missing_mse": 0.00016653513011988252,
+      "overall_r2": 0.9998524727777274,
+      "overall_mse": 0.0001474487507948652
     },
     {
       "solenoidal_fraction": 1.0,
       "train_rank": 12,
       "missing_r2": 0.9999173374690449,
-      "missing_mse": 8.231447282014415e-05
+      "missing_mse": 8.231447282014415e-05,
+      "overall_r2": 0.999923238125956,
+      "overall_mse": 7.673679647268727e-05
     }
   ]
 }

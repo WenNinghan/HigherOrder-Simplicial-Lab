@@ -31,8 +31,10 @@ def evaluate_linear_control():
             weights, *_ = np.linalg.lstsq(basis[mask], observed[i, mask], rcond=None)
             pred[i] = basis @ weights
         r2, mse = compute_r2_and_mse(torch.from_numpy(pred), test["y_true"], 1 - test["mask_obs"])
+        ov_r2, ov_mse = compute_r2_and_mse(torch.from_numpy(pred), test["y_true"], eval_mask=None)
         rows.append({"solenoidal_fraction": eta, "train_rank": basis.shape[1],
-                     "missing_r2": r2, "missing_mse": mse})
+                     "missing_r2": r2, "missing_mse": mse,
+                     "overall_r2": ov_r2, "overall_mse": ov_mse})
     result = {"train_seed": 42, "test_seed": 10_042, "train_count": 150, "test_count": 60,
               "masked_fraction": .40, "rows": rows}
     return result

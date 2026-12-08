@@ -2,11 +2,15 @@
 
 Implements:
 - ``HodgeSimplicialNN``: Decoupled lower (L1_down), upper (L1_up), and harmonic/self
-  simplicial convolutional network with exact orientation equivariance ``f(-x) = -f(x)``.
+  simplicial convolutional network with exact local orientation equivariance.
+- ``TiedL1SimplicialNN``: Parameter- and architecture-matched orientation-equivariant
+  control with tied ``L1 = L1_down + L1_up`` polynomial filters.
 - ``NodeGCNEdgePredictor``: Node-level L0 GCN with antisymmetric potential difference
-  readout ``h_j - h_i`` (provably blind to divergence-free curl & harmonic flows).
-- ``EdgeLineGraphGCN``: Undirected line-graph / conflated isotropic L1 baseline.
-- ``EdgeMLP``: Topology-agnostic edge-wise multilayer perceptron.
+  readout ``h_j - h_i`` (output strictly in ``im(B1.T)``, zero curl/harmonic energy).
+- ``EdgeLineGraphGCN``: Conflated undirected line-graph / isotropic L1 baseline
+  (``0.75 * LG_norm + 0.25 * L1_iso_norm``; globally odd, not locally gauge-equivariant).
+- ``EdgeMLP``: Topology-agnostic per-edge MLP (zero-imputation sanity floor on masked edges).
+- Transfer & spectral utilities (``copy_trainable``, ``spectral_completion``).
 - Benchmark datasets & trainers for (1) Missing Edge Flux Imputation & Denoising and
   (2) Topological Homotopy Trajectory Classification around cavities.
 """
@@ -14,7 +18,7 @@ Implements:
 from __future__ import annotations
 
 import heapq
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -24,8 +28,6 @@ from .complexes import SimplicialComplex, _canonical_edge
 from .hodge import (
     graph_laplacian_0,
     harmonic_basis,
-    hodge_laplacian_1,
-    synthesize_hodge_flow,
 )
 
 
@@ -262,9 +264,6 @@ class HodgeSimplicialNN(nn.Module):
         ops_f64 = build_torch_operators(
             sc, dtype=torch.float64, edge_orientations=edge_orientations
         )
-        self._ops_f64 = {
-            k: ops_f64[k] for k in ("L1_down_norm", "L1_up_norm", "U_harm")
-        }
         self.register_buffer("L1_down_norm", ops_f64["L1_down_norm"].to(dtype=dtype))
         self.register_buffer("L1_up_norm", ops_f64["L1_up_norm"].to(dtype=dtype))
         self.register_buffer("U_harm", ops_f64["U_harm"].to(dtype=dtype))
@@ -289,15 +288,6 @@ class HodgeSimplicialNN(nn.Module):
         self.out_proj = nn.Linear(hidden_channels * 2, out_channels, bias=use_bias)
         if dtype != torch.float32:
             self.to(dtype=dtype)
-
-    def _apply(self, fn):
-        super()._apply(fn)
-        if hasattr(self, "_ops_f64") and self.L1_down_norm.dtype == torch.float64:
-            dev = self.L1_down_norm.device
-            self.L1_down_norm.copy_(self._ops_f64["L1_down_norm"].to(device=dev))
-            self.L1_up_norm.copy_(self._ops_f64["L1_up_norm"].to(device=dev))
-            self.U_harm.copy_(self._ops_f64["U_harm"].to(device=dev))
-        return self
 
     def encode_edges(
         self,
@@ -326,11 +316,12 @@ class HodgeSimplicialNN(nn.Module):
         self,
         x: torch.Tensor,
         mask: Optional[torch.Tensor] = None,
+        residual_input: bool = True,
     ) -> torch.Tensor:
         x_3d, m_3d, orig_mode = _format_edge_input(x, mask)
         feat = self.encode_edges(x_3d, mask=m_3d)
         out = self.out_proj(feat)
-        if m_3d is not None and out.shape[-1] == x_3d.shape[-1]:
+        if residual_input and m_3d is not None and out.shape[-1] == x_3d.shape[-1]:
             # Residual skip on observed edges (strictly odd in x_3d)
             out = m_3d * x_3d + (1.0 - m_3d) * out + 0.15 * (m_3d * (out - x_3d))
         return _restore_edge_output(out, orig_mode)
@@ -356,9 +347,187 @@ class HodgeSimplicialNN(nn.Module):
         with torch.no_grad():
             for name, p_dst in clone.named_parameters():
                 p_dst.copy_(src_params[name])
-        if not self.training:
-            clone.eval()
+        clone.train(self.training)
         return clone
+
+
+class TiedL1ConvLayer(nn.Module):
+    """Tied-L1 counterpart to ``HodgeSimplicialConvLayer`` using only ``L1_iso = norm(B1^T B1 + B2 B2^T)``."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        filter_order: int = 2,
+        equivariant: bool = True,
+    ) -> None:
+        super().__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.filter_order = filter_order
+        self.equivariant = equivariant
+        use_bias = not equivariant
+
+        self.lin_self = nn.Linear(in_channels, out_channels, bias=use_bias)
+        self.lin_mask_obs = nn.Linear(in_channels, out_channels, bias=False)
+        self.lin_iso = nn.ModuleList(
+            [nn.Linear(in_channels, out_channels, bias=use_bias) for _ in range(filter_order)]
+        )
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        l1_iso: torch.Tensor,
+        mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        out = self.lin_self(h)
+        if mask is not None:
+            out = out + self.lin_mask_obs(mask * h)
+        h_k = h
+        for k in range(self.filter_order):
+            h_k = _op_mul(l1_iso, h_k)
+            out = out + self.lin_iso[k](h_k)
+        return out
+
+
+class TiedL1SimplicialNN(nn.Module):
+    """Orientation-equivariant architecture-matched control with tied L1 spectral filters.
+
+    Matches ``HodgeSimplicialNN(hidden_channels=32)`` in parameter count when
+    ``hidden_channels=40`` (27,320 vs. 25,696 parameters) while preserving exact
+    local ``D = diag(+-1)`` gauge equivariance, mask gating, harmonic projection,
+    and observed-edge residual skip structure.
+    """
+
+    def __init__(
+        self,
+        sc: SimplicialComplex,
+        in_channels: int = 1,
+        hidden_channels: int = 40,
+        out_channels: int = 1,
+        num_layers: int = 4,
+        filter_order: int = 2,
+        equivariant: bool = True,
+        edge_orientations: Optional[np.ndarray] = None,
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
+        super().__init__()
+        ops_f64 = build_torch_operators(
+            sc, dtype=torch.float64, edge_orientations=edge_orientations
+        )
+        self.register_buffer("L1_iso_norm", ops_f64["L1_iso_norm"].to(dtype=dtype))
+        self.register_buffer("U_harm", ops_f64["U_harm"].to(dtype=dtype))
+
+        self.equivariant = equivariant
+        use_bias = not equivariant
+        self.act = torch.tanh if equivariant else nn.GELU()
+
+        self.in_proj = nn.Linear(in_channels, hidden_channels, bias=use_bias)
+        self.layers = nn.ModuleList(
+            [
+                TiedL1ConvLayer(
+                    hidden_channels,
+                    hidden_channels,
+                    filter_order=filter_order,
+                    equivariant=equivariant,
+                )
+                for _ in range(num_layers)
+            ]
+        )
+        self.harm_proj = nn.Linear(hidden_channels, hidden_channels, bias=use_bias)
+        self.out_proj = nn.Linear(hidden_channels * 2, out_channels, bias=use_bias)
+        if dtype != torch.float32:
+            self.to(dtype=dtype)
+
+    def rebind_mesh(
+        self,
+        sc: SimplicialComplex,
+        edge_orientations: Optional[np.ndarray] = None,
+    ) -> "TiedL1SimplicialNN":
+        """Clone learnable parameters onto ``sc`` (optionally under gauge ``D = diag(+-1)``)."""
+        clone = TiedL1SimplicialNN(
+            sc=sc,
+            in_channels=self.in_proj.in_features,
+            hidden_channels=self.in_proj.out_features,
+            out_channels=self.out_proj.out_features,
+            num_layers=len(self.layers),
+            filter_order=self.layers[0].filter_order if len(self.layers) > 0 else 2,
+            equivariant=self.equivariant,
+            edge_orientations=edge_orientations,
+            dtype=self.in_proj.weight.dtype,
+        ).to(device=self.in_proj.weight.device)
+        src_params = dict(self.named_parameters())
+        with torch.no_grad():
+            for k, p in clone.named_parameters():
+                p.copy_(src_params[k])
+        clone.train(self.training)
+        return clone
+
+    def with_edge_orientations(
+        self,
+        sc: SimplicialComplex,
+        edge_orientations: np.ndarray,
+    ) -> "TiedL1SimplicialNN":
+        """Clone learnable parameters onto ``sc`` with gauge-flipped edge orientations ``D = diag(+-1)``."""
+        return self.rebind_mesh(sc=sc, edge_orientations=edge_orientations)
+
+    def encode_edges(
+        self,
+        x: torch.Tensor,
+        mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        h = self.act(self.in_proj(x))
+        h0 = h
+        for layer in self.layers:
+            h = h + self.act(layer(h, self.L1_iso_norm, mask=mask))
+            if mask is not None:
+                h = h + 0.25 * (mask * h0)
+        if self.U_harm.shape[1] > 0:
+            hc = _op_mul(self.U_harm.transpose(0, 1).contiguous(), h)
+            h_harm = _op_mul(self.U_harm, self.harm_proj(hc))
+        else:
+            h_harm = torch.zeros_like(h)
+        return torch.cat([h, h_harm], dim=-1)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask: Optional[torch.Tensor] = None,
+        residual_input: bool = True,
+    ) -> torch.Tensor:
+        x_3d, m_3d, orig_mode = _format_edge_input(x, mask)
+        feat = self.encode_edges(x_3d, mask=m_3d)
+        out = self.out_proj(feat)
+        if residual_input and m_3d is not None and out.shape[-1] == x_3d.shape[-1]:
+            out = m_3d * x_3d + (1.0 - m_3d) * out + 0.15 * (m_3d * (out - x_3d))
+        return _restore_edge_output(out, orig_mode)
+
+
+def copy_trainable(source: nn.Module, target: nn.Module) -> nn.Module:
+    """Transfer learned weights only; target boundary, harmonic and Laplacian buffers stay local."""
+    src = dict(source.named_parameters())
+    dst = dict(target.named_parameters())
+    if src.keys() != dst.keys():
+        raise ValueError("Models have incompatible learned parameters.")
+    with torch.no_grad():
+        for name, parameter in dst.items():
+            parameter.copy_(src[name])
+    return target.eval()
+
+
+def spectral_completion(
+    data: Dict[str, torch.Tensor],
+    basis: np.ndarray,
+    rcond: float = 1e-8,
+) -> np.ndarray:
+    """Fit per-signal coefficients to the visible entries of a geometry-only dictionary."""
+    obs = data["x_obs"].squeeze(-1).numpy()
+    masks = data["mask_obs"].squeeze(-1).numpy().astype(bool)
+    predicted = []
+    for y, visible in zip(obs, masks):
+        weights = np.linalg.lstsq(basis[visible], y[visible], rcond=rcond)[0]
+        predicted.append(basis @ weights)
+    return np.array(predicted)
 
 
 class NodeGCNEdgePredictor(nn.Module):
@@ -366,8 +535,11 @@ class NodeGCNEdgePredictor(nn.Module):
 
     Maps edge observations to vertices via divergence ``B1 @ x``, performs message
     passing with normalized ``L0``, and reconstructs edge flows via ``B1.T @ phi_hat``.
-    By ``im(B1.T) perp ker(B1)``, predictions have identically zero curl and harmonic
-    components, making this architecture provably blind to solenoidal flows.
+    By ``im(B1.T) perp ker(B1)``, full-complex predictions have identically zero curl
+    and harmonic energy (guaranteeing ``overall_r2 <= 0`` on pure solenoidal flows).
+    Note: under partial binary edge masking ``f = f_obs + f_miss``, the masked input
+    exhibits artificial divergence ``B1 x_obs = -B1 f_miss``, so ``missing_r2`` alone
+    can be positive at the cost of reverse flows on observed edges (``overall_r2 < 0``).
     """
 
     def __init__(
@@ -385,7 +557,6 @@ class NodeGCNEdgePredictor(nn.Module):
         ops_f64 = build_torch_operators(
             sc, dtype=torch.float64, edge_orientations=edge_orientations
         )
-        self._ops_f64 = {k: ops_f64[k] for k in ("B1", "L0_norm")}
         self.register_buffer("B1", ops_f64["B1"].to(dtype=dtype))
         self.register_buffer("L0_norm", ops_f64["L0_norm"].to(dtype=dtype))
 
@@ -402,14 +573,6 @@ class NodeGCNEdgePredictor(nn.Module):
         self.node_out = nn.Linear(hidden_channels, out_channels, bias=use_bias)
         if dtype != torch.float32:
             self.to(dtype=dtype)
-
-    def _apply(self, fn):
-        super()._apply(fn)
-        if hasattr(self, "_ops_f64") and self.B1.dtype == torch.float64:
-            dev = self.B1.device
-            self.B1.copy_(self._ops_f64["B1"].to(device=dev))
-            self.L0_norm.copy_(self._ops_f64["L0_norm"].to(device=dev))
-        return self
 
     def encode_edges(
         self,
@@ -464,9 +627,10 @@ class NodeGCNEdgePredictor(nn.Module):
 class EdgeLineGraphGCN(nn.Module):
     """Undirected Line-Graph / Conflated Isotropic L1 Edge GCN Baseline.
 
-    Conflates lower and upper adjacencies without orientation-aware decoupled
-    ``L1_down`` and ``L1_up`` filter banks (mixes unsigned line-graph diffusion with
-    a single tied ``L1`` weight).
+    Conflates lower and upper adjacencies via ``0.75 * LG_norm + 0.25 * L1_iso_norm``.
+    When ``equivariant=True``, biases are disabled with odd ``tanh`` activations so
+    the network is globally odd (``f(-x) = -f(x)``), but because ``LG_norm`` is
+    unsigned it is **not** locally ``D = diag(+-1)`` edge-orientation gauge-equivariant.
     """
 
     def __init__(
@@ -486,7 +650,6 @@ class EdgeLineGraphGCN(nn.Module):
         )
         # Unsigned undirected line-graph operator conflating edge orientations & simplices
         conflated_f64 = 0.75 * ops_f64["LG_norm"] + 0.25 * ops_f64["L1_iso_norm"]
-        self._op_conflated_f64 = conflated_f64
         self.register_buffer("op_conflated", conflated_f64.to(dtype=dtype))
 
         use_bias = not equivariant
@@ -502,12 +665,6 @@ class EdgeLineGraphGCN(nn.Module):
         self.out_proj = nn.Linear(hidden_channels, out_channels, bias=use_bias)
         if dtype != torch.float32:
             self.to(dtype=dtype)
-
-    def _apply(self, fn):
-        super()._apply(fn)
-        if hasattr(self, "_op_conflated_f64") and self.op_conflated.dtype == torch.float64:
-            self.op_conflated.copy_(self._op_conflated_f64.to(device=self.op_conflated.device))
-        return self
 
     def encode_edges(
         self,
@@ -532,7 +689,12 @@ class EdgeLineGraphGCN(nn.Module):
 
 
 class EdgeMLP(nn.Module):
-    """Topology-agnostic per-edge MLP baseline."""
+    """Topology-agnostic per-edge MLP baseline.
+
+    With ``equivariant=True`` (zero bias and odd ``tanh`` activations) and zero-filled
+    missing edge inputs ``x_obs[e] = 0``, ``EdgeMLP`` has no neighbor aggregation and
+    identically predicts ``0.0`` on every missing edge (a zero-imputation sanity floor).
+    """
 
     def __init__(
         self,
@@ -577,11 +739,14 @@ class EdgeMLP(nn.Module):
 
 
 class SimplicialTrajectoryClassifier(nn.Module):
-    """Gauge-invariant topological trajectory classifier with unified readout across backbones.
+    """Topological trajectory classifier with unified readout across backbones.
 
-    Pools latent 1-cochains via strictly ``D = diag(+-1)`` orientation-invariant L1/L2
-    norms and inner-boundary 1-cycle duality pairings ``C_bnd.T @ h``, applying the
-    exact same readout architecture and 4-layer depth across all four backbones.
+    Pools latent 1-cochains via ``D = diag(+-1)`` orientation-invariant L1/L2 norms
+    and inner-boundary 1-cycle duality pairings ``C_bnd.T @ h``, applying the same
+    readout architecture and 4-layer depth across all backbones. Exact local
+    ``D = diag(+-1)`` gauge invariance holds for ``hodge_snn``, ``node_gcn``, and
+    ``edge_mlp`` backbones; ``isotropic_l1`` (``EdgeLineGraphGCN``) breaks local
+    gauge invariance due to its unsigned line-graph adjacency term.
     """
 
     def __init__(
@@ -598,7 +763,6 @@ class SimplicialTrajectoryClassifier(nn.Module):
         ops_f64 = build_torch_operators(
             sc, dtype=torch.float64, edge_orientations=edge_orientations
         )
-        self._c_bnd_f64 = ops_f64["C_bnd"]
         self.register_buffer("C_bnd", ops_f64["C_bnd"].to(dtype=dtype))
 
         if backbone_type == "hodge_snn":
@@ -661,12 +825,6 @@ class SimplicialTrajectoryClassifier(nn.Module):
         )
         if dtype != torch.float32:
             self.to(dtype=dtype)
-
-    def _apply(self, fn):
-        super()._apply(fn)
-        if hasattr(self, "_c_bnd_f64") and self.C_bnd.dtype == torch.float64:
-            self.C_bnd.copy_(self._c_bnd_f64.to(device=self.C_bnd.device))
-        return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_3d, _, _ = _format_edge_input(x)
@@ -856,20 +1014,32 @@ def train_and_eval_imputation(
         seed=seed + 10_000,
     )
 
-    models: Dict[str, nn.Module] = {
-        "NodeGCN": NodeGCNEdgePredictor(
-            sc, in_channels=1, hidden_channels=hidden_channels, out_channels=1, equivariant=True
+    model_specs = [
+        (
+            "NodeGCN",
+            lambda: NodeGCNEdgePredictor(
+                sc, in_channels=1, hidden_channels=hidden_channels, out_channels=1, equivariant=True
+            ),
         ),
-        "EdgeMLP": EdgeMLP(
-            in_channels=1, hidden_channels=hidden_channels, out_channels=1, equivariant=True
+        (
+            "EdgeMLP",
+            lambda: EdgeMLP(
+                in_channels=1, hidden_channels=hidden_channels, out_channels=1, equivariant=True
+            ),
         ),
-        "Isotropic-L1-GCN": EdgeLineGraphGCN(
-            sc, in_channels=1, hidden_channels=hidden_channels, out_channels=1, equivariant=True
+        (
+            "Isotropic-L1-GCN",
+            lambda: EdgeLineGraphGCN(
+                sc, in_channels=1, hidden_channels=hidden_channels, out_channels=1, equivariant=True
+            ),
         ),
-        "HodgeSimplicialNN": HodgeSimplicialNN(
-            sc, in_channels=1, hidden_channels=hidden_channels, out_channels=1, equivariant=True
+        (
+            "HodgeSimplicialNN",
+            lambda: HodgeSimplicialNN(
+                sc, in_channels=1, hidden_channels=hidden_channels, out_channels=1, equivariant=True
+            ),
         ),
-    }
+    ]
 
     x_tr, y_tr, m_tr = train_data["x_obs"], train_data["y_true"], train_data["mask_obs"]
     x_te, y_te, m_te = test_data["x_obs"], test_data["y_true"], test_data["mask_obs"]
@@ -877,13 +1047,15 @@ def train_and_eval_imputation(
     missing_te = 1.0 - m_te
 
     results: Dict[str, Dict[str, float]] = {}
-    for name, model in models.items():
+    for name, factory in model_specs:
+        torch.manual_seed(seed)
+        model = factory()
         optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-5)
         model.train()
         for _ in range(epochs):
             optimizer.zero_grad()
             pred = model(x_tr, mask=m_tr)
-            # Loss weighted on missing edges (80%) + denoising observed edges (20%)
+            # Loss weighted on missing edges (85%) + denoising observed edges (15%)
             loss_miss = ((pred - y_tr) ** 2 * missing_tr).sum() / missing_tr.sum().clamp_min(1.0)
             loss_obs = ((pred - y_tr) ** 2 * m_tr).sum() / m_tr.sum().clamp_min(1.0)
             loss = 0.85 * loss_miss + 0.15 * loss_obs
@@ -947,6 +1119,7 @@ def generate_homotopy_trajectory_dataset(
     radius_range: Tuple[float, float] = (0.30, 0.55),
     curl_noise_std: float = 0.45,
     grad_noise_std: float = 0.25,
+    edge_noise_std: float = 0.0,
     seed: int = 42,
 ) -> Dict[str, torch.Tensor]:
     """Generate discrete oriented trajectory 1-cochains in 4 homotopy classes.
@@ -957,8 +1130,9 @@ def generate_homotopy_trajectory_dataset(
     - Class 2: Counter-clockwise loop winding around Hole B ``(0, +1)``
     - Class 3: Contractible loop in filled 2-simplex region ``(0, 0)``
 
-    Adds both triangle-hopping homotopy deformations (``B2 @ psi_noise``) and
-    local backtrack gradient spurs (``B1.T @ phi_noise``).
+    Adds triangle-hopping homotopy deformations (``B2 @ psi_noise``), local backtrack
+    gradient spurs (``B1.T @ phi_noise``), and optional unstructured edge-level Gaussian
+    observation noise (``edge_noise_std > 0``) to stress-test harmonic projections.
     """
     if sc.coords is None:
         raise ValueError("generate_homotopy_trajectory_dataset requires 2D coords on sc.")
@@ -1042,6 +1216,8 @@ def generate_homotopy_trajectory_dataset(
             if grad_noise_std > 0:
                 phi_pert = grad_noise_std * rng.standard_normal(n0)
                 cochain = cochain + (b1.T @ phi_pert)
+            if edge_noise_std > 0:
+                cochain = cochain + edge_noise_std * rng.standard_normal(n1)
 
             x_list[idx_out] = cochain.astype(np.float32)
             y_list[idx_out] = cls_id

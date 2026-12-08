@@ -157,7 +157,7 @@ def harmonic_basis(
 
     if (
         align_to_holes
-        and beta_1 >= 2
+        and beta_1 >= 1
         and sc.coords is not None
         and "hole_centers" in sc.metadata
     ):
@@ -407,10 +407,13 @@ def cavity_filling_filtration(
 ) -> Dict[str, np.ndarray]:
     """Track L1 Hodge spectrum and beta_1 as 2-simplices fill faces and seal cavities.
 
-    Phase 1: Progressively adds the complex's mesh 2-simplices from 0% to 100%,
-             reducing beta_1 from (N1 - N0 + 1) down to the topological cavity count.
-    Phase 2: Sequentially caps each topological hole in ``sc.metadata['hole_cap_triangles']``,
-             annihilating the remaining harmonic zero-modes one cavity at a time.
+    Phase 1: Pure 2-simplex filtration on the fixed 1-skeleton (``N1`` constant),
+             progressively adding the complex's mesh 2-simplices from 0% to 100%,
+             reducing ``beta_1`` from ``(N1 - N0 + 1)`` down to the cavity count.
+    Phase 2: Cavity-filling topological surgery sequentially adding ear-clipped cap
+             2-simplices in ``sc.metadata['hole_cap_triangles']`` (introducing
+             interior chord edges tracked in ``n1_history``), annihilating the
+             remaining harmonic zero-modes one cavity at a time.
     """
     rng = np.random.default_rng(seed)
     base_tris = [tuple(map(int, t)) for t in sc.triangles]
@@ -432,6 +435,7 @@ def cavity_filling_filtration(
 
     beta1_list: List[int] = []
     gap_list: List[float] = []
+    n1_list: List[int] = []
     n2_list: List[int] = []
     stage_labels: List[str] = []
     low_eigs = np.zeros((len(stages), num_lowest_eigs), dtype=np.float64)
@@ -456,12 +460,14 @@ def cavity_filling_filtration(
 
         beta1_list.append(b1_val)
         gap_list.append(spectral_gap)
+        n1_list.append(sub_sc.num_edges)
         n2_list.append(sub_sc.num_triangles)
         stage_labels.append(label)
 
     mesh_end_step = len(counts) - 1
     return {
         "step": np.arange(len(stages), dtype=np.int64),
+        "n1_history": np.array(n1_list, dtype=np.int64),
         "num_triangles": np.array(n2_list, dtype=np.int64),
         "beta_1": np.array(beta1_list, dtype=np.int64),
         "spectral_gap": np.array(gap_list, dtype=np.float64),
